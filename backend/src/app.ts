@@ -18,6 +18,11 @@ app.use(cors({
 
 app.use(express.json());
 
+// 2. Root Welcome Route
+app.get('/', (_req, res) => {
+    res.status(200).send('AeroRoute AI Backend is running. Access the API gateway at /api/v1 or check health at /api/health.');
+});
+
 // 2. Health Check
 app.get('/api/health', (_req, res) => {
     res.status(200).json({ status: 'healthy', service: 'AeroRoute API' });

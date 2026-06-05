@@ -10,7 +10,7 @@ interface RouteTelemetry {
     message?: string;
 }
 
-// Use relative path in the browser to leverage Next.js rewrites proxy (prevents CORS and build-time env injection issues)
+// Set backend URL (use relative path in browser to trigger proxy)
 const BACKEND_URL = typeof window !== 'undefined' ? '' : (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000');
 
 export const useEVRoute = () => {
@@ -26,7 +26,7 @@ export const useEVRoute = () => {
         setError(null);
 
         try {
-            // 1. Call our C++ Core via the Express backend
+            // Call the backend API
             const response = await fetch(`${BACKEND_URL}/api/v1/route`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -47,7 +47,7 @@ export const useEVRoute = () => {
                 throw new Error(data.message || 'Unknown Engine Error.');
             }
 
-            // Provide safe defaults for fields the C++ engine may not return
+            // Fallback defaults if the engine misses fields
             const enrichedData: RouteTelemetry = {
                 status: data.status,
                 latency: data.latency ?? 0,
@@ -57,7 +57,7 @@ export const useEVRoute = () => {
                 message: data.message,
             };
 
-            // 2. Fetch OSRM road geometry through our BACKEND PROXY (avoids browser CORS)
+            // Fetch route geometry via proxy to avoid CORS
             if (enrichedData.coordinates.length >= 2) {
                 try {
                     const osrmResponse = await fetch(`${BACKEND_URL}/api/v1/osrm-proxy`, {
@@ -76,7 +76,7 @@ export const useEVRoute = () => {
                         }
                     }
                 } catch (osrmErr) {
-                    // OSRM is optional enrichment — don't fail the whole route if it's down
+                    // If OSRM fails, we'll just show the straight-line waypoints
                     console.warn('[useEVRoute] OSRM road path fetch failed, using waypoints only:', osrmErr);
                 }
             }

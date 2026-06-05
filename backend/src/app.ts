@@ -4,7 +4,7 @@ import routingRoutes from './routes/routingRoutes';
 
 const app = express();
 
-// 1. Middleware Shield — Explicitly allow the Next.js frontend origin
+// Allow requests from the frontend
 app.use(cors({
     origin: [
         'http://localhost:3000',
@@ -18,17 +18,17 @@ app.use(cors({
 
 app.use(express.json());
 
-// 2. Root Welcome Route
+// Basic route to check if the server is up
 app.get('/', (_req, res) => {
     res.status(200).send('AeroRoute AI Backend is running. Access the API gateway at /api/v1 or check health at /api/health.');
 });
 
-// 2. Health Check
+// Health check endpoint
 app.get('/api/health', (_req, res) => {
     res.status(200).json({ status: 'healthy', service: 'AeroRoute API' });
 });
 
-// 3. OSRM Proxy — avoids browser CORS blocks on the public OSRM server
+// Proxy for OSRM to avoid CORS issues in the browser
 app.post('/api/v1/osrm-proxy', async (req, res) => {
     try {
         const { coordinates } = req.body as { coordinates: number[][] };
@@ -55,13 +55,12 @@ app.post('/api/v1/osrm-proxy', async (req, res) => {
     }
 });
 
-// 4. Mount the API Gateway
+// Register routes
 app.use('/api/v1', routingRoutes);
 
-// 5. Ignite the Server
+// Start server
 const PORT = process.env.PORT || 5000;
 
 app.listen(PORT, () => {
-    console.log(`[AeroRoute API] Core engine bridge is ONLINE.`);
-    console.log(`[AeroRoute API] Server is actively listening on http://localhost:${PORT}`);
+    console.log(`Backend is running on port ${PORT}`);
 });

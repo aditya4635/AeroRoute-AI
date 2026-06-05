@@ -5,7 +5,7 @@
 #include <cmath>
 #include <algorithm>
 
-// Physical Constants
+// Constants
 const double GRAVITY = 9.81;
 const double AIR_DENSITY = 1.225;
 const double ROLLING_RESISTANCE = 0.015;
@@ -39,7 +39,7 @@ double calculate_vehicle_consumption(double mass_kg, double drag_coeff, double f
     return (power_watts / speed_kmh); // Wh/km — power_watts / speed_kmh already gives correct units
 }
 
-// Fixed signature: Now explicitly accepts blocked_stations_str
+// Main routing algorithm
 RouteTelemetry execute_physics_routing(double origin_lat, double origin_lng, double dest_lat, double dest_lng, 
                                        int initial_soc, double battery_kwh, double mass_kg, double drag_coeff, 
                                        std::string blocked_stations_str) {
@@ -72,7 +72,7 @@ RouteTelemetry execute_physics_routing(double origin_lat, double origin_lng, dou
             double absolute_emergency_range = (battery_kwh * (initial_soc / 100.0) * 1000.0) / wh_per_km;
             if (dist_to_dest <= absolute_emergency_range) break;
 
-            // Availability Masking logic
+            // Skip blocked stations
             std::string current_node_id = "STATION_" + std::to_string((int)current_distance_covered);
             if (blocked_stations_str.find(current_node_id) != std::string::npos) {
                 current_distance_covered += (max_range_km / 2); 
@@ -117,7 +117,7 @@ int main(int argc, char* argv[]) {
         double battery_kwh = std::stod(argv[6]);
         double mass_kg     = std::stod(argv[7]);
         double drag_coeff  = std::stod(argv[8]);
-        std::string blocked_list = argv[9]; // Extracting here
+        std::string blocked_list = argv[9];
 
         RouteTelemetry telemetry = execute_physics_routing(origin_lat, origin_lng, dest_lat, dest_lng, battery_soc, battery_kwh, mass_kg, drag_coeff, blocked_list);
         

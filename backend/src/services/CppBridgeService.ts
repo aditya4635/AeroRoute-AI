@@ -13,8 +13,7 @@ export const executeRoutingEngine = async (
     occupiedStations: string[]
 ): Promise<any> => {
     return new Promise((resolve, reject) => {
-        // In Docker: the binary is at ./core_engine (copied during build)
-        // In local dev: the binary is at ../core-engine/core_engine.exe
+        // Path to the compiled C++ binary
         let enginePath = process.env.ENGINE_PATH 
             || path.join(process.cwd(), 'core_engine');
         
@@ -22,7 +21,7 @@ export const executeRoutingEngine = async (
             enginePath = path.resolve(process.cwd(), enginePath);
         }
         
-        // Explicitly format the dynamic variables into a string array for the OS command line
+        // Setup command line arguments
         const args = [
             String(originLat),
             String(originLng),
@@ -35,21 +34,21 @@ export const executeRoutingEngine = async (
             occupiedStations.join(',')
         ];
 
-        // Spawn the child process and execute the C++ mathematical core
+        // Run the C++ engine
         execFile(enginePath, args, (error, stdout, stderr) => {
-            // Defense 1: Catch actual OS-level execution failures (e.g., file not found, permission denied)
+            // Handle process errors
             if (error && !stdout) {
-                console.error("[AeroRoute API] Fatal Process Error:", error);
-                if (stderr) console.error("[AeroRoute API] STDERR:", stderr);
+                console.error("Engine process error:", error);
+                if (stderr) console.error("Engine stderr:", stderr);
                 return reject(new Error("Failed to execute the C++ core engine."));
             }
 
-            // Defense 2: Safely parse the JSON payload returned from the C++ standard output
+            // Parse the JSON output
             try {
                 const telemetry = JSON.parse(stdout.trim());
                 resolve(telemetry);
             } catch (parseError) {
-                console.error("[AeroRoute API] JSON Parse Error. Raw C++ Output:", stdout);
+                console.error("Failed to parse engine output:", stdout);
                 reject(new Error("C++ Engine returned corrupted telemetry data."));
             }
         });

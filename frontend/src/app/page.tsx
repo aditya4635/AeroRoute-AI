@@ -4,12 +4,12 @@ import { useState } from 'react';
 import dynamic from 'next/dynamic';
 import { useEVRoute } from '../hooks/useEVRoute';
 
-// Dynamically import the map to bypass Next.js SSR issues
+// Load the map dynamically so it doesn't break server-side rendering
 const AeroMap = dynamic(() => import('../components/AeroMap'), {
     ssr: false,
     loading: () => (
         <div className="h-full w-full bg-yellow-100 flex items-center justify-center font-mono text-xl border-4 border-black">
-            [ LOADING GEOSPATIAL CORE... ]
+            [ LOADING MAP... ]
         </div>
     )
 });
@@ -21,7 +21,7 @@ interface VehicleProfile {
     dragCoefficient: number;
 }
 
-// 1. Define the Profile Registry with the General EV as the default
+// Available vehicle profiles
 const VEHICLE_PROFILES: Record<string, VehicleProfile> = {
     general: {
         name: "General EV (Standard Baseline)",
@@ -43,8 +43,7 @@ const VEHICLE_PROFILES: Record<string, VehicleProfile> = {
     }
 };
 
-// Example React/Next.js UI Implementation State
-// const [selectedProfile, setSelectedProfile] = useState<keyof typeof VEHICLE_PROFILES>('general');
+
 
 export default function Dashboard() {
     const { telemetry, isLoading: routeLoading, error: routeError, calculateOptimalRoute } = useEVRoute();

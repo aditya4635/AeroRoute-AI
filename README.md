@@ -2,6 +2,9 @@
 
 An intelligent, high-performance Electric Vehicle (EV) routing platform engineered for scale, minimal latency, and robust energy conservation.
 
+Access the project live-- https://aeroroute-ai-1.onrender.com
+
+
 ## System Architecture
 
 AeroRoute AI is architected using a modern, decoupled microservices pattern, designed to bridge highly interactive web visualizations with raw computational power.
@@ -49,7 +52,7 @@ This repository is fully containerized using Docker to ensure perfect reproducib
 - Docker Engine
 - Docker Compose
 
-### Running the Platform locally
+### Running with Docker
 
 1. Clone the repository and navigate to the root directory.
 2. Spin up the infrastructure using Docker Compose:
@@ -61,6 +64,27 @@ docker-compose up --build -d
 3. **Verify Deployment:**
    - Frontend is available at: `http://localhost:3000`
    - Backend API Health check is available at: `http://localhost:3001/api/health`
+
+### Running Locally (Manual Setup)
+
+If you prefer to run the frontend and backend servers directly without Docker:
+
+**1. Backend API Server**
+Navigate to the `backend` directory, install dependencies, and start the development server:
+```bash
+cd backend
+npm install
+npm run dev
+```
+
+**2. Frontend Server**
+Open a new terminal, navigate to the `frontend` directory, install dependencies, and start the development server:
+```bash
+cd frontend
+npm install
+npm run dev
+```
+The frontend UI will be accessible at `http://localhost:3000`.
 
 ### Architecture Note on Containerization
 The `backend` multi-stage Dockerfile is pre-configured for a production CI/CD pipeline. In a live environment, the `builder` stage would utilize `cmake` and `g++` to compile the core C++ binaries directly into the lightweight Alpine container before moving strictly the compiled artifacts to the runner image. The Next.js frontend utilizes Next's `standalone` output mode to drastically minimize image footprint.

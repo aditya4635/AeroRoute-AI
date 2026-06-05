@@ -15,8 +15,12 @@ export const executeRoutingEngine = async (
     return new Promise((resolve, reject) => {
         // In Docker: the binary is at ./core_engine (copied during build)
         // In local dev: the binary is at ../core-engine/core_engine.exe
-        const enginePath = process.env.ENGINE_PATH 
+        let enginePath = process.env.ENGINE_PATH 
             || path.join(process.cwd(), 'core_engine');
+        
+        if (!path.isAbsolute(enginePath)) {
+            enginePath = path.resolve(process.cwd(), enginePath);
+        }
         
         // Explicitly format the dynamic variables into a string array for the OS command line
         const args = [

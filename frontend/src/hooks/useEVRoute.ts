@@ -33,7 +33,14 @@ export const useEVRoute = () => {
                 body: JSON.stringify({ originLat, originLng, destLat, destLng, batteryLevel, batteryCapacityKwh, massKg, dragCoefficient }),
             });
 
-            if (!response.ok) throw new Error(`Engine unreachable: ${response.status}`);
+            if (!response.ok) {
+                try {
+                    const errData = await response.json();
+                    throw new Error(errData.message || `Engine unreachable: ${response.status}`);
+                } catch {
+                    throw new Error(`Engine unreachable: ${response.status}`);
+                }
+            }
             const data = await response.json();
 
             if (data.status !== 'SUCCESS' && data.status !== 'CRITICAL_BATTERY_WARN') {

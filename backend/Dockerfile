@@ -25,8 +25,8 @@ FROM node:18-alpine AS runner
 
 WORKDIR /app
 
-# Install libstdc++ needed by the compiled C++ binary at runtime
-RUN apk add --no-cache libstdc++
+# Install libstdc++ and libgcc needed by the compiled C++ binary at runtime
+RUN apk add --no-cache libstdc++ libgcc
 
 # Copy production deps only
 COPY backend/package*.json ./

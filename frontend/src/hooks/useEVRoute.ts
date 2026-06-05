@@ -10,7 +10,8 @@ interface RouteTelemetry {
     message?: string;
 }
 
-const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000';
+// Use relative path in the browser to leverage Next.js rewrites proxy (prevents CORS and build-time env injection issues)
+const BACKEND_URL = typeof window !== 'undefined' ? '' : (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000');
 
 export const useEVRoute = () => {
     const [telemetry, setTelemetry] = useState<RouteTelemetry | null>(null);

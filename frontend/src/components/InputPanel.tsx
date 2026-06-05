@@ -1,7 +1,13 @@
 'use client';
 
 import React, { useState } from 'react';
-import { RouteRequestPayload } from '../hooks/useEVRoute';
+
+export interface RouteRequestPayload {
+  origin: { latitude: number; longitude: number };
+  destination: { latitude: number; longitude: number };
+  currentBatteryPercentage: number;
+  vehicleModel: string;
+}
 
 interface InputPanelProps {
   onCalculateRoute: (payload: RouteRequestPayload) => void;

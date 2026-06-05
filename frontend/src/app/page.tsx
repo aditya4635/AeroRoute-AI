@@ -14,7 +14,7 @@ const AeroMap = dynamic(() => import('../components/AeroMap'), {
     )
 });
 
-export interface VehicleProfile {
+interface VehicleProfile {
     name: string;
     batteryCapacityKwh: number;
     massKg: number;
@@ -22,7 +22,7 @@ export interface VehicleProfile {
 }
 
 // 1. Define the Profile Registry with the General EV as the default
-export const VEHICLE_PROFILES: Record<string, VehicleProfile> = {
+const VEHICLE_PROFILES: Record<string, VehicleProfile> = {
     general: {
         name: "General EV (Standard Baseline)",
         batteryCapacityKwh: 60.0,

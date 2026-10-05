@@ -23,6 +23,12 @@ interface VehicleProfile {
 
 // Available vehicle profiles
 const VEHICLE_PROFILES: Record<string, VehicleProfile> = {
+    paper_test_ev: {
+        name: "Paper Test EV (10kWh)",
+        batteryCapacityKwh: 10.0,
+        massKg: 1500.0,
+        dragCoefficient: 0.28
+    },
     general: {
         name: "General EV (Standard Baseline)",
         batteryCapacityKwh: 60.0,
@@ -43,8 +49,6 @@ const VEHICLE_PROFILES: Record<string, VehicleProfile> = {
     }
 };
 
-
-
 export default function Dashboard() {
     const { telemetry, isLoading: routeLoading, error: routeError, calculateOptimalRoute } = useEVRoute();
     
@@ -52,7 +56,8 @@ export default function Dashboard() {
     const [battery, setBattery] = useState<number>(75);
     const [originCity, setOriginCity] = useState<string>("New Delhi");
     const [destCity, setDestCity] = useState<string>("Mumbai");
-   const [selectedProfile, setSelectedProfile] = useState<keyof typeof VEHICLE_PROFILES>('general'); 
+    const [selectedProfile, setSelectedProfile] = useState<keyof typeof VEHICLE_PROFILES>('paper_test_ev'); 
+    const [congestionLevel, setCongestionLevel] = useState<string>('light');
     const [isGeocoding, setIsGeocoding] = useState<boolean>(false);
     const [geoError, setGeoError] = useState<string | null>(null);
 
@@ -84,9 +89,11 @@ export default function Dashboard() {
                 originCoords.lng, 
                 destCoords.lat, 
                 destCoords.lng, 
-                battery,selectedVehicle.batteryCapacityKwh, 
-            selectedVehicle.massKg,         
-            selectedVehicle.dragCoefficient
+                battery,
+                selectedVehicle.batteryCapacityKwh, 
+                selectedVehicle.massKg,         
+                selectedVehicle.dragCoefficient,
+                congestionLevel
             );
         } catch (err: any) {
             setGeoError(err.message);
@@ -106,7 +113,7 @@ export default function Dashboard() {
                     AeroRoute AI // Core
                 </h1>
                 <p className="text-md md:text-lg font-bold mt-2 border-t-2 border-black pt-2 uppercase tracking-tight">
-                    High-Performance C++ Telematics & PI-DQN Routing Pipeline
+                    PI-DDQN Physics-Informed Routing Pipeline
                 </p>
             </header>
 
@@ -165,11 +172,25 @@ export default function Dashboard() {
                                     <option key={key} value={key}>{profile.name}</option>
                                 ))}
                             </select>
-                            <div className="mt-2 text-xs font-bold text-gray-500 uppercase space-y-0.5">
-                                <p>Battery: {VEHICLE_PROFILES[selectedProfile].batteryCapacityKwh} kWh</p>
-                                <p>Mass: {VEHICLE_PROFILES[selectedProfile].massKg} kg</p>
-                                <p>Cd: {VEHICLE_PROFILES[selectedProfile].dragCoefficient}</p>
+                            <div className="mt-2 text-xs font-bold text-gray-500 uppercase flex gap-4">
+                                <span>⚡ {VEHICLE_PROFILES[selectedProfile].batteryCapacityKwh} kWh</span>
+                                <span>⚖️ {VEHICLE_PROFILES[selectedProfile].massKg} kg</span>
+                                <span>💨 Cd: {VEHICLE_PROFILES[selectedProfile].dragCoefficient}</span>
                             </div>
+                        </div>
+
+                        {/* CONGESTION LEVEL SELECTOR */}
+                        <div className="pt-2 border-t-4 border-black">
+                            <label className="block text-sm font-black uppercase mb-2">Traffic Congestion</label>
+                            <select
+                                value={congestionLevel}
+                                onChange={e => setCongestionLevel(e.target.value)}
+                                className="w-full bg-white border-4 border-black p-3 font-bold text-lg focus:bg-yellow-50 outline-none transition-colors shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] cursor-pointer appearance-none"
+                            >
+                                <option value="light">Light (25% Active EVs)</option>
+                                <option value="heavy">Heavy (50% Active EVs)</option>
+                                <option value="gridlock">Gridlock (100% Active EVs)</option>
+                            </select>
                         </div>
                     </div>
 
@@ -178,7 +199,7 @@ export default function Dashboard() {
                         disabled={isBusy} 
                         className="w-full mt-6 bg-yellow-300 hover:bg-yellow-200 text-black font-black text-xl py-4 px-4 border-4 border-black transition-transform active:translate-x-1 active:translate-y-1 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] active:shadow-none uppercase tracking-tight"
                     >
-                        {isGeocoding ? '>> LOCATING...' : routeLoading ? '>> EXECUTING C++...' : '>> ENGAGE ENGINE'}
+                        {isGeocoding ? '>> LOCATING...' : routeLoading ? '>> EXECUTING ROUTING...' : '>> ENGAGE ENGINE'}
                     </button>
                     
                     {(geoError || routeError) && (
@@ -189,48 +210,75 @@ export default function Dashboard() {
                 </div>
 
                {/* PANEL 2: LIVE TELEMETRY OUT */}
-<div className="bg-white border-4 border-black p-6 shadow-[8px_8px_0px_0px_rgba(0,0,0,1)]">
-    <h2 className="text-2xl font-black uppercase bg-black text-white p-2 mb-4 tracking-tight">
-        02 // TELEMETRY
-    </h2>
-    {telemetry ? (
-        <div className="space-y-4 font-bold text-lg">
-            
-            {/* DYNAMIC CONDITION BANNER */}
-            {telemetry.status === "CRITICAL_BATTERY_WARN" ? (
-                <div className="bg-red-500 text-white border-4 border-black p-3 font-black animate-bounce text-center text-sm uppercase">
-                    !! CRITICAL RANGE DEPLETION DETECTED: ENFORCING EMERGENCY CHARGER INTERCEPT !!
-                </div>
-            ) : (
-                <div className="bg-emerald-400 text-black border-4 border-black p-2 font-black text-center text-sm uppercase">
-                    System Nominal // Safe Range Verified
-                </div>
-            )}
+                <div className="bg-white border-4 border-black p-6 shadow-[8px_8px_0px_0px_rgba(0,0,0,1)]">
+                    <h2 className="text-2xl font-black uppercase bg-black text-white p-2 mb-4 tracking-tight">
+                        02 // TELEMETRY
+                    </h2>
+                    {telemetry ? (
+                        <div className="space-y-3 font-bold text-lg">
+                            
+                            {/* DYNAMIC CONDITION BANNER */}
+                            {telemetry.status === "CRITICAL_BATTERY_WARN" ? (
+                                <div className="bg-red-500 text-white border-4 border-black p-3 font-black animate-bounce text-center text-sm uppercase">
+                                    !! CRITICAL RANGE DEPLETION DETECTED !!
+                                </div>
+                            ) : telemetry.metrics?.constraintViolations > 0 ? (
+                                <div className="bg-yellow-400 text-black border-4 border-black p-3 font-black text-center text-sm uppercase">
+                                    Constraint Violation Detected
+                                </div>
+                            ) : (
+                                <div className="bg-emerald-400 text-black border-4 border-black p-3 font-black text-center text-sm uppercase">
+                                    Mission Success: Zero Violations
+                                </div>
+                            )}
 
-            <div className="flex justify-between items-center py-2 border-b-4 border-black">
-                <span className="uppercase">Core State:</span>
-                <span className={`border-2 border-black px-2 py-0.5 text-sm font-black ${telemetry.status === "CRITICAL_BATTERY_WARN" ? "bg-red-500 text-white" : "bg-emerald-400 text-black"}`}>
-                    {telemetry.status}
-                </span>
-            </div>
-            <div className="flex justify-between items-center py-2 border-b-4 border-black">
-                <span className="uppercase">C++ Latency:</span>
-                <span className="bg-black text-white px-2 py-0.5 font-black">{(telemetry.latency ?? 0).toFixed(4)} ms</span>
-            </div>
-            <div className="flex justify-between items-center py-2 border-b-4 border-black">
-                <span className="uppercase">Energy Saved:</span>
-                <span className="text-emerald-600 font-black">+{(telemetry.energySaved ?? 0).toFixed(2)}%</span>
-            </div>
-            <div className="flex justify-between items-center py-2 border-b-4 border-black">
-                <span className="uppercase">AI Confidence:</span>
-                <span className={`${(telemetry.confidence ?? 0) < 0.90 ? "text-red-600" : "text-black"} font-black`}>
-                    {((telemetry.confidence ?? 0) * 100).toFixed(2)}%
-                </span>
-            </div>
-        </div>
-    ) : (
-        <div className="text-gray-500 font-bold p-4 border-4 border-dashed border-gray-400 text-center uppercase">
-            Awaiting Route Core Initialization...
+                            <div className="flex justify-between items-center py-2 border-b-4 border-black">
+                                <span className="uppercase text-sm">Algorithm:</span>
+                                <span className="border-2 border-black px-2 py-0.5 text-sm font-black bg-white">
+                                    PI-DDQN
+                                </span>
+                            </div>
+                            <div className="flex justify-between items-center py-2 border-b-4 border-black">
+                                <span className="uppercase text-sm">Engine Latency:</span>
+                                <span className="bg-black text-white px-2 py-0.5 font-black text-sm">{(telemetry.latency ?? 0).toFixed(2)} ms</span>
+                            </div>
+                            <div className="flex justify-between items-center py-2 border-b-4 border-black">
+                                <span className="uppercase text-sm">Total Distance:</span>
+                                <span className="font-black text-sm">{telemetry.metrics?.totalDistance_km?.toFixed(1)} km</span>
+                            </div>
+                            <div className="flex justify-between items-center py-2 border-b-4 border-black">
+                                <span className="uppercase text-sm">Energy Consumption:</span>
+                                <span className="text-blue-600 font-black text-sm">{telemetry.metrics?.energyConsumption_kWh_per_100km?.toFixed(2)} kWh/100km</span>
+                            </div>
+                            <div className="flex justify-between items-center py-2 border-b-4 border-black">
+                                <span className="uppercase text-sm">Congestion Penalty:</span>
+                                <span className="text-red-600 font-black text-sm">+{telemetry.metrics?.congestionPenalty_pct?.toFixed(1)}%</span>
+                            </div>
+                            <div className="flex justify-between items-center py-2 border-b-4 border-black">
+                                <span className="uppercase text-sm">Actions Masked:</span>
+                                <span className="text-purple-600 font-black text-sm">{telemetry.metrics?.actionsMasked} blocked</span>
+                            </div>
+                            <div className="flex justify-between items-center py-2 border-b-4 border-black">
+                                <span className="uppercase text-sm">Charging Stops:</span>
+                                <span className="font-black text-sm">{telemetry.metrics?.chargingStopsCount}</span>
+                            </div>
+                            
+                            {telemetry.chargingStops?.length > 0 && (
+                                <div className="mt-4 border-4 border-black p-3 bg-yellow-50 text-sm">
+                                    <h3 className="font-black uppercase mb-2">Charging Itinerary:</h3>
+                                    {telemetry.chargingStops.map((stop, i) => (
+                                        <div key={i} className="mb-2 last:mb-0 pb-2 border-b-2 border-black last:border-0">
+                                            <div className="font-black">{stop.name}</div>
+                                            <div className="text-xs">Power: {stop.power_kw} kW</div>
+                                            <div className="text-xs">Time: {stop.chargeTime_mins} mins</div>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    ) : (
+                        <div className="text-gray-500 font-bold p-4 border-4 border-dashed border-gray-400 text-center uppercase">
+                            Awaiting Route Core Initialization...
                         </div>
                     )}
                 </div>

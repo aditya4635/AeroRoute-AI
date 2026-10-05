@@ -1,11 +1,46 @@
 import { useState, useCallback } from 'react';
 
-interface RouteTelemetry {
+export interface ChargingStopInfo {
+    name: string;
+    lat: number;
+    lng: number;
+    operator: string;
+    power_kw: number;
+    socBefore_pct: number;
+    socAfter_pct: number;
+    chargeTime_mins: number;
+    distanceFromRoute_km: number;
+}
+
+export interface SocWaypoint {
+    distance_km: number;
+    soc_pct: number;
+    lat: number;
+    lng: number;
+}
+
+export interface RouteTelemetry {
     status: string;
+    algorithm: string;
     latency: number;
+    coordinates: number[][];
+    chargingStops: ChargingStopInfo[];
+    socProfile: SocWaypoint[];
+    metrics: {
+        energyConsumption_kWh_per_100km: number;
+        totalEnergyUsed_kWh: number;
+        totalDistance_km: number;
+        totalTime_mins: number;
+        constraintViolations: number;
+        socAtArrival_pct: number;
+        congestionLevel: string;
+        congestionPenalty_pct: number;
+        chargingStopsCount: number;
+        missionSuccess: boolean;
+        actionsMasked: number;
+    };
     energySaved: number;
     confidence: number;
-    coordinates: number[][];
     roadPath?: [number, number][];
     message?: string;
 }
@@ -20,7 +55,7 @@ export const useEVRoute = () => {
 
     const calculateOptimalRoute = useCallback(async (
         originLat: number, originLng: number, destLat: number, destLng: number,
-        batteryLevel: number, batteryCapacityKwh: number, massKg: number, dragCoefficient: number
+        batteryLevel: number, batteryCapacityKwh: number, massKg: number, dragCoefficient: number, congestionLevel: string = 'light'
     ) => {
         setIsLoading(true);
         setError(null);
@@ -30,7 +65,7 @@ export const useEVRoute = () => {
             const response = await fetch(`${BACKEND_URL}/api/v1/route`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ originLat, originLng, destLat, destLng, batteryLevel, batteryCapacityKwh, massKg, dragCoefficient }),
+                body: JSON.stringify({ originLat, originLng, destLat, destLng, batteryLevel, batteryCapacityKwh, massKg, dragCoefficient, congestionLevel }),
             });
 
             if (!response.ok) {
@@ -41,36 +76,26 @@ export const useEVRoute = () => {
                     throw new Error(`Engine unreachable: ${response.status}`);
                 }
             }
-            const data = await response.json();
+            const data: RouteTelemetry = await response.json();
 
             if (data.status !== 'SUCCESS' && data.status !== 'CRITICAL_BATTERY_WARN') {
                 throw new Error(data.message || 'Unknown Engine Error.');
             }
 
-            // Fallback defaults if the engine misses fields
-            const enrichedData: RouteTelemetry = {
-                status: data.status,
-                latency: data.latency ?? 0,
-                energySaved: data.energySaved ?? 30.0,
-                confidence: data.confidence ?? 0.998,
-                coordinates: data.coordinates ?? [],
-                message: data.message,
-            };
-
             // Fetch route geometry via proxy to avoid CORS
-            if (enrichedData.coordinates.length >= 2) {
+            if (data.coordinates && data.coordinates.length >= 2) {
                 try {
                     const osrmResponse = await fetch(`${BACKEND_URL}/api/v1/osrm-proxy`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ coordinates: enrichedData.coordinates }),
+                        body: JSON.stringify({ coordinates: data.coordinates }),
                     });
 
                     if (osrmResponse.ok) {
                         const osrmData = await osrmResponse.json();
                         if (osrmData.code === 'Ok' && osrmData.routes?.[0]) {
                             // Convert GeoJSON [lng, lat] to Leaflet [lat, lng]
-                            enrichedData.roadPath = osrmData.routes[0].geometry.coordinates.map(
+                            data.roadPath = osrmData.routes[0].geometry.coordinates.map(
                                 (c: number[]) => [c[1], c[0]] as [number, number]
                             );
                         }
@@ -81,7 +106,7 @@ export const useEVRoute = () => {
                 }
             }
 
-            setTelemetry(enrichedData);
+            setTelemetry(data);
 
         } catch (err: unknown) {
             const message = err instanceof Error ? err.message : 'Failed to complete route calculation.';

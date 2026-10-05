@@ -33,8 +33,19 @@ const chargerIcon = new L.Icon({
     shadowSize: [41, 41]
 });
 
+interface ChargingStopInfo {
+    name: string;
+    lat: number;
+    lng: number;
+    operator: string;
+    power_kw: number;
+    socBefore_pct: number;
+    socAfter_pct: number;
+}
+
 interface TelemetryData {
     coordinates: number[][];
+    chargingStops?: ChargingStopInfo[];
     roadPath?: [number, number][];
 }
 
@@ -68,23 +79,24 @@ function MapBoundsFitter({ positions }: { positions: [number, number][] }) {
 export default function AeroMap({ telemetry, onMapClick }: AeroMapProps) {
     const defaultCenter: [number, number] = [20.5937, 78.9629];
 
-    // Convert C++ waypoints [lng, lat] -> Leaflet [lat, lng]
+    // Convert waypoints [lng, lat] -> Leaflet [lat, lng]
     const waypoints: [number, number][] = telemetry?.coordinates
         ? telemetry.coordinates.map((c: number[]) => [c[1], c[0]] as [number, number])
         : [];
 
-    // The physical road path from OSRM (already in [lat, lng] from the hook)
     const roadPath = telemetry?.roadPath || [];
     const mapCenter = waypoints.length > 0 ? waypoints[0] : defaultCenter;
 
-    // Split waypoints: first = origin, last = destination, middle = available charging stops
     const origin = waypoints.length > 0 ? waypoints[0] : null;
     const destination = waypoints.length > 1 ? waypoints[waypoints.length - 1] : null;
-    const chargingStops = waypoints.length > 2 ? waypoints.slice(1, -1) : [];
+    const chargingStops = telemetry?.chargingStops || [];
 
     return (
         <MapContainer center={mapCenter} zoom={5} style={{ height: '100%', width: '100%', minHeight: '500px' }}>
-            <TileLayer url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png" />
+            <TileLayer
+                url="https://tiles.stadiamaps.com/tiles/alidade_smooth_dark/{z}/{x}/{y}{r}.png"
+                attribution='&copy; <a href="https://stadiamaps.com/">Stadia Maps</a>, &copy; <a href="https://openmaptiles.org/">OpenMapTiles</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+            />
             <MapClickHandler onMapClick={onMapClick} />
 
             {/* Draw the Physical Road Path */}
@@ -92,36 +104,39 @@ export default function AeroMap({ telemetry, onMapClick }: AeroMapProps) {
                 <Polyline positions={roadPath} color="#10b981" weight={4} opacity={0.8} />
             )}
 
-            {/* Fallback: draw straight line between C++ waypoints if no OSRM road path */}
+            {/* Fallback: draw straight line */}
             {roadPath.length === 0 && waypoints.length >= 2 && (
                 <Polyline positions={waypoints} color="#3b82f6" weight={3} opacity={0.6} dashArray="10,8" />
             )}
 
-            {/* Origin Marker (Green) */}
+            {/* Origin Marker */}
             {origin && (
                 <Marker position={origin} icon={originIcon}>
                     <Popup><strong>Origin</strong></Popup>
                 </Marker>
             )}
 
-            {/* Available Charging Stops (Blue) — these are the ones the C++ engine selected based on vehicle physics and station availability */}
-            {chargingStops.map((pos, idx) => (
-                <Marker key={`charger-${idx}`} position={pos} icon={chargerIcon}>
+            {/* Explicit Charging Stops */}
+            {chargingStops.map((stop, idx) => (
+                <Marker key={`charger-${idx}`} position={[stop.lat, stop.lng]} icon={chargerIcon}>
                     <Popup>
-                        <strong>Charging Stop #{idx + 1}</strong><br />
-                        Status: Available
+                        <strong>{stop.name}</strong><br />
+                        Operator: {stop.operator}<br />
+                        Power: {stop.power_kw} kW<br />
+                        SOC Entry: {stop.socBefore_pct}%<br />
+                        SOC Exit: {stop.socAfter_pct}%
                     </Popup>
                 </Marker>
             ))}
 
-            {/* Destination Marker (Red) */}
+            {/* Destination Marker */}
             {destination && (
                 <Marker position={destination} icon={destIcon}>
                     <Popup><strong>Destination</strong></Popup>
                 </Marker>
             )}
 
-            {/* Auto-fit the map to show the full route */}
+            {/* Auto-fit map bounds */}
             {waypoints.length >= 2 && <MapBoundsFitter positions={waypoints} />}
         </MapContainer>
     );

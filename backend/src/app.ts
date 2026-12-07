@@ -45,7 +45,17 @@ app.post('/api/v1/osrm-proxy', async (req, res) => {
 
         const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${waypointString}?overview=full&geometries=geojson`;
 
-        const osrmResponse = await fetch(osrmUrl);
+        const osrmResponse = await fetch(osrmUrl, {
+            headers: {
+                'User-Agent': 'AeroRoute-AI/1.0 (+https://github.com/aditya4635/AeroRoute-AI)',
+                'Accept': 'application/json',
+            },
+            signal: AbortSignal.timeout(10_000),
+        });
+        if (!osrmResponse.ok) {
+            res.status(502).json({ error: `OSRM upstream returned ${osrmResponse.status}.` });
+            return;
+        }
         const osrmData = await osrmResponse.json();
 
         res.status(200).json(osrmData);

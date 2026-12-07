@@ -62,7 +62,18 @@ export default function Dashboard() {
     const [geoError, setGeoError] = useState<string | null>(null);
 
     const geocodeCity = async (cityName: string) => {
+        const coordMatch = cityName.trim().match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+        if (coordMatch) {
+            return {
+                lat: parseFloat(coordMatch[1]),
+                lng: parseFloat(coordMatch[2])
+            };
+        }
+
         const response = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(cityName)}`);
+        if (!response.ok) {
+            throw new Error(`Geocoding service unavailable (${response.status}) for [${cityName}].`);
+        }
         const data = await response.json();
         
         if (data && data.length > 0) {

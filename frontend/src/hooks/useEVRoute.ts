@@ -69,12 +69,14 @@ export const useEVRoute = () => {
             });
 
             if (!response.ok) {
+                let errorMessage = `Engine unreachable: ${response.status}`;
                 try {
                     const errData = await response.json();
-                    throw new Error(errData.message || `Engine unreachable: ${response.status}`);
+                    if (errData?.message) errorMessage = errData.message;
                 } catch {
-                    throw new Error(`Engine unreachable: ${response.status}`);
+                    // Ignore non-JSON error body
                 }
+                throw new Error(errorMessage);
             }
             const data: RouteTelemetry = await response.json();
 
@@ -82,8 +84,8 @@ export const useEVRoute = () => {
                 throw new Error(data.message || 'Unknown Engine Error.');
             }
 
-            // Fetch route geometry via proxy to avoid CORS
-            if (data.coordinates && data.coordinates.length >= 2) {
+            // Use backend-verified road geometry when present; otherwise fetch via proxy
+            if ((!data.roadPath || data.roadPath.length < 2) && data.coordinates && data.coordinates.length >= 2) {
                 try {
                     const osrmResponse = await fetch(`${BACKEND_URL}/api/v1/osrm-proxy`, {
                         method: 'POST',

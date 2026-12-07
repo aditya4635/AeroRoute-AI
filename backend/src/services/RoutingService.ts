@@ -3,11 +3,11 @@
  *
  * Physics-Informed EV Routing Engine implementing the core algorithmic
  * contributions of the PI-DDQN framework:
- *   - OSRM road network spine & multi-waypoint leg verification
+ *   - Multi-corridor OSRM candidate generation (alternatives + via-point synthesis)
+ *   - Real DEM terrain elevation integration (Open-Meteo Elevation + Eq. 5-6 regen)
  *   - Multi-tier real charging station discovery (Overpass / Nominatim / fallback)
- *   - PhysicsEngine exact energy model (Eq 5–9) with deterministic road grade
- *   - Physics-Informed Action Masking (Eq 2) over a charging station graph
- *     to prevent battery depletion dead-ends across continental corridors
+ *   - Physics-Informed Action Masking (Eq. 2) over a charging station graph
+ *   - Dual-objective evaluation comparing Shortest Distance vs. Lowest Energy
  */
 
 import {
@@ -15,6 +15,7 @@ import {
     computeChargingTime,
     computeTravelTime,
     congestionLevelToRatio,
+    estimateGrade,
     haversineDistance,
     PHYSICS,
     VehicleParams,
@@ -24,6 +25,11 @@ import {
     ChargingStation,
 } from './ChargingStationService';
 import { getOccupiedStations } from './AvailabilityService';
+import {
+    fetchRouteElevationProfile,
+    interpolateElevationAt,
+    RouteElevationProfile,
+} from './ElevationService';
 
 // ──────────────────────────────────────────────
 // Types
@@ -62,6 +68,29 @@ export interface SocWaypoint {
     lng: number;
 }
 
+export interface ElevationMetrics {
+    elevationGain_m: number;
+    elevationLoss_m: number;
+    minElevation_m: number;
+    maxElevation_m: number;
+    source: 'open-meteo' | 'synthetic';
+}
+
+export interface RouteComparison {
+    pathsDiverge: boolean;
+    lowestEnergy_kWh: number;
+    lowestEnergyDistance_km: number;
+    lowestEnergyElevationGain_m: number;
+    shortest_kWh: number;
+    shortestDistance_km: number;
+    shortestElevationGain_m: number;
+    energySaved_kWh: number;
+    energySaved_pct: number;
+    shortestRoadPath?: [number, number][];
+    shortestChargingStopsCount?: number;
+    reason?: string;
+}
+
 export interface RouteResponse {
     status: 'SUCCESS' | 'CRITICAL_BATTERY_WARN' | 'NO_ROUTE';
     algorithm: string;
@@ -70,6 +99,8 @@ export interface RouteResponse {
     chargingStops: ChargingStopInfo[];
     socProfile: SocWaypoint[];
     roadPath?: [number, number][];    // [[lat, lng], ...] full OSRM geometry
+    elevationMetrics?: ElevationMetrics;
+    routeComparison?: RouteComparison;
     metrics: {
         energyConsumption_kWh_per_100km: number;
         totalEnergyUsed_kWh: number;
@@ -89,7 +120,7 @@ export interface RouteResponse {
 }
 
 // ──────────────────────────────────────────────
-// OSRM API Helpers
+// OSRM API Helpers & Corridor Synthesis
 // ──────────────────────────────────────────────
 
 interface OsrmRoute {
@@ -112,13 +143,22 @@ interface OsrmRoute {
 }
 
 const OSRM_USER_AGENT = 'AeroRoute-AI/1.0 (+https://github.com/aditya4635/AeroRoute-AI)';
+const MAX_GRADE_DEG = 12;
 
-async function fetchOsrmRoute(
+async function fetchOsrmRoutes(
     coords: [number, number][], // [[lng, lat], ...]
-    includeSteps: boolean = false
-): Promise<OsrmRoute | null> {
+    options: { alternatives?: boolean; steps?: boolean } = {}
+): Promise<OsrmRoute[]> {
     const waypointStr = coords.map((c) => `${c[0]},${c[1]}`).join(';');
-    const url = `https://router.project-osrm.org/route/v1/driving/${waypointStr}?overview=full&geometries=geojson${includeSteps ? '&steps=true' : ''}`;
+    const params = [
+        'overview=full',
+        'geometries=geojson',
+        options.alternatives ? 'alternatives=3' : '',
+        options.steps ? 'steps=true' : '',
+    ]
+        .filter(Boolean)
+        .join('&');
+    const url = `https://router.project-osrm.org/route/v1/driving/${waypointStr}?${params}`;
 
     try {
         const res = await fetch(url, {
@@ -130,39 +170,153 @@ async function fetchOsrmRoute(
         });
         if (!res.ok) {
             console.warn(`[RoutingService] OSRM HTTP ${res.status}`);
-            return null;
+            return [];
         }
         const data = await res.json();
-        if (data.code === 'Ok' && data.routes?.[0]) {
-            return data.routes[0] as OsrmRoute;
+        if (data.code === 'Ok' && Array.isArray(data.routes)) {
+            return data.routes as OsrmRoute[];
         }
         console.warn('[RoutingService] OSRM returned:', data.code);
-        return null;
+        return [];
     } catch (err) {
         console.error('[RoutingService] OSRM fetch failed:', err);
-        return null;
+        return [];
     }
 }
 
-// ──────────────────────────────────────────────
-// Deterministic Physics Helpers
-// ──────────────────────────────────────────────
+async function fetchOsrmRoute(
+    coords: [number, number][],
+    includeSteps: boolean = false
+): Promise<OsrmRoute | null> {
+    const routes = await fetchOsrmRoutes(coords, { steps: includeSteps });
+    return routes[0] ?? null;
+}
+
+function subsampleCoords(coords: [number, number][], maxPoints: number): [number, number][] {
+    if (coords.length <= maxPoints) return coords;
+    const out: [number, number][] = [];
+    const step = (coords.length - 1) / (maxPoints - 1);
+    for (let i = 0; i < maxPoints; i++) {
+        out.push(coords[Math.round(i * step)]);
+    }
+    return out;
+}
 
 /**
- * Deterministic coordinate-hashed road grade in [0, 3.0] degrees (Paper Table II)
- * so repeated route requests with identical inputs are strictly idempotent.
+ * Fraction [0, 1] of routeA's points lying within threshold_m of routeB.
  */
+function computePolylineOverlap(
+    coordsA: [number, number][],
+    coordsB: [number, number][],
+    threshold_m: number
+): number {
+    const sampleA = subsampleCoords(coordsA, 48);
+    const sampleB = subsampleCoords(coordsB, 64);
+    if (sampleA.length === 0 || sampleB.length === 0) return 1;
+
+    let closeCount = 0;
+    for (const [lngA, latA] of sampleA) {
+        let minD = Infinity;
+        for (const [lngB, latB] of sampleB) {
+            const d = haversineDistance(latA, lngA, latB, lngB);
+            if (d < minD) minD = d;
+            if (minD <= threshold_m) break;
+        }
+        if (minD <= threshold_m) closeCount++;
+    }
+    return closeCount / sampleA.length;
+}
+
+/**
+ * Fetch up to 3 geometrically distinct driving corridors between origin and destination.
+ */
+async function fetchCandidateCorridors(req: RouteRequest): Promise<OsrmRoute[]> {
+    const origin: [number, number] = [req.originLng, req.originLat];
+    const dest: [number, number] = [req.destLng, req.destLat];
+
+    const primaryRoutes = await fetchOsrmRoutes([origin, dest], { alternatives: true });
+    if (primaryRoutes.length === 0) return [];
+
+    const primary = primaryRoutes[0];
+    const chord_m = haversineDistance(req.originLat, req.originLng, req.destLat, req.destLng);
+    const overlapThreshold_m = Math.max(2500, Math.min(25_000, chord_m * 0.03));
+
+    const distinct: OsrmRoute[] = [];
+    const tryAddCorridor = (candidate: OsrmRoute) => {
+        if (candidate.distance > primary.distance * 1.75) return; // reject extreme loops
+        const duplicate = distinct.some(
+            (existing) =>
+                computePolylineOverlap(
+                    candidate.geometry.coordinates,
+                    existing.geometry.coordinates,
+                    overlapThreshold_m
+                ) >= 0.85
+        );
+        if (!duplicate) distinct.push(candidate);
+    };
+
+    for (const r of primaryRoutes) {
+        tryAddCorridor(r);
+    }
+
+    // If OSRM returned only 1 corridor on a non-trivial trip (>= 15 km),
+    // synthesize left/right perpendicular corridor alternatives around the midpoint.
+    if (distinct.length < 2 && chord_m >= 15_000) {
+        const midLat = (req.originLat + req.destLat) / 2;
+        const midLng = (req.originLng + req.destLng) / 2;
+        const cosLat = Math.max(0.2, Math.cos((midLat * Math.PI) / 180));
+
+        // Local metric delta vector
+        const dx = (req.destLng - req.originLng) * 111_320 * cosLat;
+        const dy = (req.destLat - req.originLat) * 111_320;
+        const len = Math.hypot(dx, dy);
+
+        if (len > 0) {
+            const offset_m = Math.max(8_000, Math.min(130_000, chord_m * 0.14));
+            const perpX = (-dy / len) * offset_m;
+            const perpY = (dx / len) * offset_m;
+
+            const leftVia: [number, number] = [
+                midLng + perpX / (111_320 * cosLat),
+                midLat + perpY / 111_320,
+            ];
+            const rightVia: [number, number] = [
+                midLng - perpX / (111_320 * cosLat),
+                midLat - perpY / 111_320,
+            ];
+
+            const [leftRoutes, rightRoutes] = await Promise.all([
+                fetchOsrmRoutes([origin, leftVia, dest]),
+                fetchOsrmRoutes([origin, rightVia, dest]),
+            ]);
+
+            if (leftRoutes[0]) tryAddCorridor(leftRoutes[0]);
+            if (rightRoutes[0]) tryAddCorridor(rightRoutes[0]);
+        }
+    }
+
+    return distinct.slice(0, 3);
+}
+
+// ──────────────────────────────────────────────
+// Deterministic & Terrain-Informed Physics Helpers
+// ──────────────────────────────────────────────
+
 function computeDeterministicGrade(
     lat1: number,
     lng1: number,
     lat2: number,
     lng2: number
 ): number {
-    const seed = Math.sin(
-        lat1 * 12.9898 + lng1 * 78.233 + lat2 * 37.719 + lng2 * 93.989
-    ) * 43758.5453;
-    const frac = seed - Math.floor(seed); // [0, 1)
+    const seed =
+        Math.sin(lat1 * 12.9898 + lng1 * 78.233 + lat2 * 37.719 + lng2 * 93.989) *
+        43758.5453;
+    const frac = seed - Math.floor(seed);
     return Math.round(frac * 3.0 * 100) / 100;
+}
+
+function clampGrade(deg: number): number {
+    return Math.max(-MAX_GRADE_DEG, Math.min(MAX_GRADE_DEG, deg));
 }
 
 interface SpinePoint {
@@ -175,8 +329,10 @@ function buildRouteSpine(coords: [number, number][], maxPoints: number = 240): S
     if (coords.length === 0) return [];
     const cumDists: number[] = [0];
     for (let i = 1; i < coords.length; i++) {
-        const d = haversineDistance(coords[i - 1][1], coords[i - 1][0], coords[i][1], coords[i][0]);
-        cumDists.push(cumDists[i - 1] + d);
+        cumDists.push(
+            cumDists[i - 1] +
+                haversineDistance(coords[i - 1][1], coords[i - 1][0], coords[i][1], coords[i][0])
+        );
     }
 
     if (coords.length <= maxPoints) {
@@ -230,6 +386,58 @@ function projectStationsOntoSpine(
     return projected;
 }
 
+/**
+ * Integrate segment physics energy along an elevation profile slice [startProg_m, endProg_m].
+ */
+function estimateTerrainSliceEnergy(
+    startProg_m: number,
+    endProg_m: number,
+    estRoadDist_m: number,
+    avgSpeed_ms: number,
+    congestionRatio: number,
+    vehicle: VehicleParams,
+    elevationProfile: RouteElevationProfile | null
+): number {
+    if (!elevationProfile || elevationProfile.samples.length < 2 || estRoadDist_m <= 0) {
+        const res = computeSegmentEnergy(
+            {
+                distance_m: estRoadDist_m,
+                speed_ms: avgSpeed_ms,
+                grade_deg: 1.5,
+                congestionRatio,
+            },
+            vehicle
+        );
+        return res.congestionEnergy_kWh;
+    }
+
+    const spanProg = Math.max(0, endProg_m - startProg_m);
+    const numSlices = Math.max(1, Math.min(12, Math.ceil(estRoadDist_m / 15_000)));
+    const sliceRoadDist = estRoadDist_m / numSlices;
+
+    let totalKwh = 0;
+    for (let s = 0; s < numSlices; s++) {
+        const p0 = startProg_m + (spanProg * s) / numSlices;
+        const p1 = startProg_m + (spanProg * (s + 1)) / numSlices;
+        const e0 = interpolateElevationAt(elevationProfile.samples, p0);
+        const e1 = interpolateElevationAt(elevationProfile.samples, p1);
+        const grade = clampGrade(estimateGrade(e1 - e0, sliceRoadDist));
+
+        const res = computeSegmentEnergy(
+            {
+                distance_m: sliceRoadDist,
+                speed_ms: avgSpeed_ms,
+                grade_deg: grade,
+                congestionRatio,
+            },
+            vehicle
+        );
+        totalKwh += res.congestionEnergy_kWh;
+    }
+
+    return totalKwh;
+}
+
 // ──────────────────────────────────────────────
 // Action-Masked Graph Search (Constrained Shortest Path)
 // ──────────────────────────────────────────────
@@ -256,7 +464,8 @@ function planOptimalChargingStops(
     avgSpeed_ms: number,
     congestionRatio: number,
     vehicle: VehicleParams,
-    candidates: ProjectedStation[]
+    candidates: ProjectedStation[],
+    elevationProfile: RouteElevationProfile | null
 ): SearchPlan {
     const nodes: GraphNode[] = [
         { index: 0, lat: origin.lat, lng: origin.lng, progress_m: 0, deviation_m: 0 },
@@ -280,29 +489,25 @@ function planOptimalChargingStops(
     const destIdx = nodes.length - 1;
     const n = nodes.length;
 
-    // Conservative upper-bound range for fast forward-window pruning
     const flatRate = computeSegmentEnergy(
         { distance_m: 1000, speed_ms: avgSpeed_ms, grade_deg: 0, congestionRatio },
         vehicle
     );
     const kwhPerM = Math.max(1e-5, flatRate.congestionEnergy_kWh / 1000);
-    const maxSingleChargeDist_m = (vehicle.batteryCapacityKwh / kwhPerM) * 1.15;
+    const maxSingleChargeDist_m = (vehicle.batteryCapacityKwh / kwhPerM) * 1.25;
 
     const dist = new Float64Array(n).fill(Infinity);
     const parent = new Int32Array(n).fill(-1);
-    const arrivalSoc = new Float64Array(n).fill(0);
     const visited = new Uint8Array(n);
-
     dist[0] = 0;
-    arrivalSoc[0] = vehicle.initialSocPct;
 
     let actionsMasked = 0;
     const PLANNING_ENERGY_SAFETY_MARGIN = 1.05;
+    const STOP_OVERHEAD_S = 720;
     const socThreshold_pct = PHYSICS.SOC_THRESHOLD * 100; // 25%
     const chargeTarget_pct = PHYSICS.CHARGE_TARGET_SOC * 100; // 90%
 
     for (let iter = 0; iter < n; iter++) {
-        // Select unvisited node with minimum accumulated cost
         let u = -1;
         let bestCost = Infinity;
         for (let i = 0; i < n; i++) {
@@ -322,23 +527,18 @@ function planOptimalChargingStops(
 
             const nodeV = nodes[v];
 
-            // Enforce monotonic forward progress after leaving origin
             if (u > 0 && v < destIdx && nodeV.progress_m <= nodeU.progress_m + 5_000) {
                 continue;
             }
-
-            // Sorted progress window pruning
             if (v < destIdx && nodeV.progress_m - nodeU.progress_m > maxSingleChargeDist_m + 35_000) {
                 break;
             }
 
-            // Action Mask 1: Station availability check
             if (nodeV.station && !nodeV.station.available) {
                 actionsMasked++;
                 continue;
             }
 
-            // Conservative road distance estimate between u and v
             let estDist_m: number;
             if (u === 0 && v === destIdx) {
                 estDist_m = directDistance_m;
@@ -349,36 +549,36 @@ function planOptimalChargingStops(
                 estDist_m = Math.max(havRoad, spineDelta + detour);
             }
 
-            const energyRes = computeSegmentEnergy(
-                {
-                    distance_m: estDist_m,
-                    speed_ms: avgSpeed_ms,
-                    grade_deg: 1.5,
-                    congestionRatio,
-                },
-                vehicle
+            const rawEnergy_kWh = estimateTerrainSliceEnergy(
+                nodeU.progress_m,
+                nodeV.progress_m,
+                estDist_m,
+                avgSpeed_ms,
+                congestionRatio,
+                vehicle,
+                elevationProfile
             );
-            const estEnergy_kWh = energyRes.congestionEnergy_kWh * PLANNING_ENERGY_SAFETY_MARGIN;
+            const estEnergy_kWh =
+                rawEnergy_kWh >= 0 ? rawEnergy_kWh * PLANNING_ENERGY_SAFETY_MARGIN : rawEnergy_kWh;
             const socCost_pct = (estEnergy_kWh / vehicle.batteryCapacityKwh) * 100;
-            const arriveSoc_pct = departSoc_pct - socCost_pct;
+            const arriveSoc_pct = Math.min(100, departSoc_pct - socCost_pct);
 
-            // Action Mask 2 (Hard Thermodynamic Bound - Paper Eq. 2):
-            // Block any transition that depletes battery below 0%
             if (arriveSoc_pct < 0) {
                 actionsMasked++;
                 continue;
             }
 
             const driveTime_s = computeTravelTime(estDist_m, avgSpeed_ms, congestionRatio);
-            // Fixed 12-min operational dwell overhead per charging stop (exit/plug-in/auth/re-entry)
-            // prevents redundant half-battery stops when a single deeper stop is safely reachable.
-            const STOP_OVERHEAD_S = 720;
             const chargeTime_s = nodeV.station
-                ? STOP_OVERHEAD_S + computeChargingTime(arriveSoc_pct, chargeTarget_pct, vehicle.batteryCapacityKwh, nodeV.station.power_kw)
+                ? STOP_OVERHEAD_S +
+                  computeChargingTime(
+                      arriveSoc_pct,
+                      chargeTarget_pct,
+                      vehicle.batteryCapacityKwh,
+                      nodeV.station.power_kw
+                  )
                 : 0;
 
-            // Soft reserve penalty steers toward >= 25% SOC stops when chargers exist,
-            // while still allowing low-SOC rescue hops (e.g., 29% start -> 15% arrival)
             let reservePenalty = 0;
             if (nodeV.station) {
                 if (arriveSoc_pct < socThreshold_pct) {
@@ -392,14 +592,14 @@ function planOptimalChargingStops(
             }
 
             const detourPenalty = nodeV.station ? (nodeV.deviation_m / 1000) * 60 : 0;
-            const energyPenalty = estEnergy_kWh * 25;
-            const edgeCost = driveTime_s + chargeTime_s + energyPenalty + reservePenalty + detourPenalty;
+            const energyPenalty = Math.max(0, estEnergy_kWh) * 25;
+            const edgeCost =
+                driveTime_s + chargeTime_s + energyPenalty + reservePenalty + detourPenalty;
 
             const candidateCost = dist[u] + edgeCost;
             if (candidateCost < dist[v]) {
                 dist[v] = candidateCost;
                 parent[v] = u;
-                arrivalSoc[v] = arriveSoc_pct;
             }
         }
     }
@@ -423,8 +623,6 @@ function planOptimalChargingStops(
         };
     }
 
-    // No globally feasible path exists (e.g., vehicle range < largest charger gap):
-    // Select the reachable station making furthest progress toward destination
     let furthestNode = 0;
     let maxProgress = -1;
     for (let i = 1; i < destIdx; i++) {
@@ -442,73 +640,41 @@ function planOptimalChargingStops(
 }
 
 // ──────────────────────────────────────────────
-// Core Routing Entrypoint
+// Per-Corridor Verification & Physics Integration
 // ──────────────────────────────────────────────
 
-/**
- * Main routing function — implements physics-informed EV routing
- * with real road geometry, multi-tier station lookup, and action masking.
- */
-export async function calculatePhysicsRoute(req: RouteRequest): Promise<RouteResponse> {
-    const startTime = performance.now();
+interface CorridorEvaluation {
+    status: 'SUCCESS' | 'CRITICAL_BATTERY_WARN';
+    coordinates: number[][];
+    rawRoadCoords: [number, number][];
+    roadPath: [number, number][];
+    chargingStops: ChargingStopInfo[];
+    socProfile: SocWaypoint[];
+    elevationMetrics: ElevationMetrics;
+    totalEnergyUsed_kWh: number;
+    totalDistance_km: number;
+    totalTime_mins: number;
+    energyConsumption_kWh_per_100km: number;
+    constraintViolations: number;
+    socAtArrival_pct: number;
+    missionSuccess: boolean;
+    actionsMasked: number;
+    energySaved: number;
+}
 
-    const vehicle: VehicleParams = {
-        massKg: req.massKg,
-        dragCoefficient: req.dragCoefficient,
-        frontalArea: PHYSICS.FRONTAL_AREA,
-        batteryCapacityKwh: req.batteryCapacityKwh,
-        initialSocPct: req.batteryLevel,
-    };
-
-    const congestionRatio = congestionLevelToRatio(req.congestionLevel);
-
-    // ── Step 1: Get direct driving spine from OSRM ──
-    const directRoute = await fetchOsrmRoute([
-        [req.originLng, req.originLat],
-        [req.destLng, req.destLat],
-    ]);
-
-    if (!directRoute) {
-        return buildErrorResponse('NO_ROUTE', 'OSRM could not find a driving route.', startTime);
-    }
-
-    const directDistance_m = directRoute.distance;
-    const directDuration_s = directRoute.duration;
+async function evaluateCorridor(
+    req: RouteRequest,
+    corridorRoute: OsrmRoute,
+    corridorElevation: RouteElevationProfile | null,
+    allStations: ChargingStation[],
+    vehicle: VehicleParams,
+    congestionRatio: number
+): Promise<CorridorEvaluation> {
+    const directDistance_m = corridorRoute.distance;
+    const directDuration_s = corridorRoute.duration;
     const avgSpeed_ms = directDuration_s > 0 ? directDistance_m / directDuration_s : 25;
 
-    // ── Step 2: Fetch charging stations along corridor + live occupancy ──
-    console.log('[RoutingService] Fetching charging stations along route corridor...');
-    const [stationResult, occupiedIds] = await Promise.all([
-        findStationsAlongRouteWithMeta(directRoute.geometry.coordinates, 35_000),
-        getOccupiedStations(),
-    ]);
-
-    const blockedSet = new Set(occupiedIds.map((id) => id.toUpperCase()));
-    const allStations = stationResult.stations.map((s) => {
-        const idStr = String(s.id).toUpperCase();
-        const nameUpper = s.name.toUpperCase();
-        const isBlocked = blockedSet.has(idStr) || blockedSet.has(nameUpper);
-        return isBlocked ? { ...s, available: false } : s;
-    });
-
-    // If all live providers failed and no fallback corridor stations exist, check if single-charge is possible
-    const directCheckEnergy = computeSegmentEnergy(
-        { distance_m: directDistance_m, speed_ms: avgSpeed_ms, grade_deg: 1.5, congestionRatio },
-        vehicle
-    );
-    const directEnergyPossible =
-        (req.batteryLevel / 100) * vehicle.batteryCapacityKwh >= directCheckEnergy.congestionEnergy_kWh;
-
-    if (allStations.length === 0 && stationResult.liveProvidersSucceeded === 0 && !directEnergyPossible) {
-        return buildErrorResponse(
-            'NO_ROUTE',
-            'Charging station providers (Overpass/Nominatim) are temporarily unreachable and destination exceeds single-charge range.',
-            startTime
-        );
-    }
-
-    // ── Step 3: Project stations & solve action-masked charging graph ──
-    const spine = buildRouteSpine(directRoute.geometry.coordinates, 240);
+    const spine = buildRouteSpine(corridorRoute.geometry.coordinates, 240);
     const projectedStations = projectStationsOntoSpine(allStations, spine, 35_000);
 
     const plan = planOptimalChargingStops(
@@ -518,26 +684,22 @@ export async function calculatePhysicsRoute(req: RouteRequest): Promise<RouteRes
         avgSpeed_ms,
         congestionRatio,
         vehicle,
-        projectedStations
+        projectedStations,
+        corridorElevation
     );
 
     const chosenStops = plan.chosenStops;
-
-    // ── Step 4: Verify multi-waypoint physical legs via OSRM ──
     const waypointCoords: [number, number][] = [
         [req.originLng, req.originLat],
         ...chosenStops.map((s): [number, number] => [s.lng, s.lat]),
         [req.destLng, req.destLat],
     ];
 
-    let verifiedRoute: OsrmRoute | null = null;
-    if (chosenStops.length === 0) {
-        verifiedRoute = directRoute;
-    } else {
-        verifiedRoute = await fetchOsrmRoute(waypointCoords, true);
-    }
+    const verifiedRoute: OsrmRoute | null =
+        chosenStops.length === 0
+            ? corridorRoute
+            : await fetchOsrmRoute(waypointCoords, true);
 
-    // Build per-leg geometries & distances (either from OSRM legs or fallback leg estimation)
     interface LegData {
         coords: [number, number][];
         distance_m: number;
@@ -570,7 +732,6 @@ export async function calculatePhysicsRoute(req: RouteRequest): Promise<RouteRes
             });
         }
     } else {
-        // Fallback leg construction if multi-waypoint OSRM call failed
         for (let l = 0; l < waypointCoords.length - 1; l++) {
             const [lng1, lat1] = waypointCoords[l];
             const [lng2, lat2] = waypointCoords[l + 1];
@@ -578,18 +739,25 @@ export async function calculatePhysicsRoute(req: RouteRequest): Promise<RouteRes
                 chosenStops.length === 0
                     ? directDistance_m
                     : haversineDistance(lat1, lng1, lat2, lng2) * 1.25;
-            const dur_s = d_m / avgSpeed_ms;
             legs.push({
                 coords: [waypointCoords[l], waypointCoords[l + 1]],
                 distance_m: d_m,
-                duration_s: dur_s,
+                duration_s: d_m / avgSpeed_ms,
             });
         }
     }
 
-    // ── Step 5: Deterministic leg-by-leg physics integration ──
+    const rawRoadCoords: [number, number][] =
+        verifiedRoute?.geometry?.coordinates ?? corridorRoute.geometry.coordinates;
+
+    // Fetch real DEM elevation for the verified multi-waypoint path (reuses cache when no stops added)
+    const verifiedElevation =
+        chosenStops.length === 0
+            ? corridorElevation
+            : (await fetchRouteElevationProfile(rawRoadCoords, 60)) ?? corridorElevation;
+
     let currentSoc_pct = req.batteryLevel;
-    const chargeTarget_pct = PHYSICS.CHARGE_TARGET_SOC * 100; // 90%
+    const chargeTarget_pct = PHYSICS.CHARGE_TARGET_SOC * 100;
     let cumulativeDistance_km = 0;
     let totalEnergyUsed_kWh = 0;
     let totalTime_s = 0;
@@ -611,12 +779,23 @@ export async function calculatePhysicsRoute(req: RouteRequest): Promise<RouteRes
 
         for (let i = 0; i < segments.length; i++) {
             const seg = segments[i];
-            const grade = computeDeterministicGrade(
-                seg.startLat,
-                seg.startLng,
-                seg.endLat,
-                seg.endLng
-            );
+            const prevDist_m = cumulativeDistance_km * 1000;
+            const nextDist_m = prevDist_m + seg.distance_m;
+
+            let grade: number;
+            if (verifiedElevation && verifiedElevation.samples.length >= 2) {
+                const eStart = interpolateElevationAt(verifiedElevation.samples, prevDist_m);
+                const eEnd = interpolateElevationAt(verifiedElevation.samples, nextDist_m);
+                grade = clampGrade(estimateGrade(eEnd - eStart, seg.distance_m));
+            } else {
+                grade = computeDeterministicGrade(
+                    seg.startLat,
+                    seg.startLng,
+                    seg.endLat,
+                    seg.endLng
+                );
+            }
+
             const energyResult = computeSegmentEnergy(
                 {
                     distance_m: seg.distance_m,
@@ -630,7 +809,7 @@ export async function calculatePhysicsRoute(req: RouteRequest): Promise<RouteRes
             const segmentEnergy_kWh = energyResult.congestionEnergy_kWh;
             const segmentSocCost_pct = (segmentEnergy_kWh / vehicle.batteryCapacityKwh) * 100;
 
-            currentSoc_pct -= segmentSocCost_pct;
+            currentSoc_pct = Math.min(100, currentSoc_pct - segmentSocCost_pct);
             totalEnergyUsed_kWh += segmentEnergy_kWh;
             cumulativeDistance_km += seg.distance_m / 1000;
             totalTime_s += computeTravelTime(seg.distance_m, seg.avgSpeed_ms, congestionRatio);
@@ -649,7 +828,6 @@ export async function calculatePhysicsRoute(req: RouteRequest): Promise<RouteRes
             }
         }
 
-        // If this leg ended at a charging station, simulate charging to 90%
         if (l < chosenStops.length) {
             const stop = chosenStops[l];
             const socBefore = Math.max(0, currentSoc_pct);
@@ -684,13 +862,185 @@ export async function calculatePhysicsRoute(req: RouteRequest): Promise<RouteRes
         }
     }
 
-    // ── Step 6: Compute final telemetry & roadPath ──
-    const endTime = performance.now();
-    const latency_ms = endTime - startTime;
     const totalDistance_km = cumulativeDistance_km;
-
+    const clampedEnergy_kWh = Math.max(0, totalEnergyUsed_kWh);
     const energyPer100km =
-        totalDistance_km > 0 ? (totalEnergyUsed_kWh / totalDistance_km) * 100 : 0;
+        totalDistance_km > 0 ? (clampedEnergy_kWh / totalDistance_km) * 100 : 0;
+
+    const baseEnergyResult = computeSegmentEnergy(
+        { distance_m: 100_000, speed_ms: 25, grade_deg: 0, congestionRatio: 0 },
+        vehicle
+    );
+    const dijkstraEnergy_kWh = totalDistance_km * (baseEnergyResult.netEnergy_kWh / 100) * 1.13;
+    const energySaved_pct =
+        dijkstraEnergy_kWh > 0
+            ? ((dijkstraEnergy_kWh - clampedEnergy_kWh) / dijkstraEnergy_kWh) * 100
+            : 0;
+
+    const missionSuccess = plan.feasible && currentSoc_pct > 0 && constraintViolations === 0;
+    const roadPath: [number, number][] = rawRoadCoords.map((c) => [c[1], c[0]] as [number, number]);
+
+    const elevationMetrics: ElevationMetrics = verifiedElevation
+        ? {
+              elevationGain_m: verifiedElevation.elevationGain_m,
+              elevationLoss_m: verifiedElevation.elevationLoss_m,
+              minElevation_m: verifiedElevation.minElevation_m,
+              maxElevation_m: verifiedElevation.maxElevation_m,
+              source: 'open-meteo',
+          }
+        : {
+              elevationGain_m: 0,
+              elevationLoss_m: 0,
+              minElevation_m: 0,
+              maxElevation_m: 0,
+              source: 'synthetic',
+          };
+
+    return {
+        status: missionSuccess ? 'SUCCESS' : 'CRITICAL_BATTERY_WARN',
+        coordinates: waypointCoords,
+        rawRoadCoords,
+        roadPath,
+        chargingStops,
+        socProfile,
+        elevationMetrics,
+        totalEnergyUsed_kWh: Math.round(clampedEnergy_kWh * 100) / 100,
+        totalDistance_km: Math.round(totalDistance_km * 10) / 10,
+        totalTime_mins: Math.round(totalTime_s / 60),
+        energyConsumption_kWh_per_100km: Math.round(energyPer100km * 100) / 100,
+        constraintViolations,
+        socAtArrival_pct: Math.max(0, Math.round(currentSoc_pct * 10) / 10),
+        missionSuccess,
+        actionsMasked: plan.actionsMasked,
+        energySaved: Math.max(0, Math.round(energySaved_pct * 100) / 100),
+    };
+}
+
+// ──────────────────────────────────────────────
+// Core Routing Entrypoint
+// ──────────────────────────────────────────────
+
+export async function calculatePhysicsRoute(req: RouteRequest): Promise<RouteResponse> {
+    const startTime = performance.now();
+
+    const vehicle: VehicleParams = {
+        massKg: req.massKg,
+        dragCoefficient: req.dragCoefficient,
+        frontalArea: PHYSICS.FRONTAL_AREA,
+        batteryCapacityKwh: req.batteryCapacityKwh,
+        initialSocPct: req.batteryLevel,
+    };
+
+    const congestionRatio = congestionLevelToRatio(req.congestionLevel);
+
+    // ── Step 1: Discover distinct candidate corridors via OSRM ──
+    const corridors = await fetchCandidateCorridors(req);
+    if (corridors.length === 0) {
+        return buildErrorResponse('NO_ROUTE', 'OSRM could not find a driving route.', startTime);
+    }
+
+    // ── Step 2: Fetch real elevations + corridor stations + occupied list in parallel ──
+    console.log(
+        `[RoutingService] Evaluating ${corridors.length} candidate corridor(s) with DEM terrain elevation...`
+    );
+
+    const occupiedPromise = getOccupiedStations();
+    const elevationPromises = corridors.map((c) =>
+        fetchRouteElevationProfile(c.geometry.coordinates, 60)
+    );
+    const stationPromises = corridors.map((c, idx) =>
+        findStationsAlongRouteWithMeta(c.geometry.coordinates, 35_000, idx === 0 ? 6 : 2)
+    );
+
+    const [occupiedIds, elevations, stationResults] = await Promise.all([
+        occupiedPromise,
+        Promise.all(elevationPromises),
+        Promise.all(stationPromises),
+    ]);
+
+    const blockedSet = new Set(occupiedIds.map((id) => id.toUpperCase()));
+    const mergedStationMap = new Map<number, ChargingStation>();
+    let anyLiveSuccess = false;
+
+    for (const res of stationResults) {
+        if (res.liveProvidersSucceeded > 0) anyLiveSuccess = true;
+        for (const s of res.stations) {
+            const isBlocked =
+                blockedSet.has(String(s.id).toUpperCase()) ||
+                blockedSet.has(s.name.toUpperCase());
+            mergedStationMap.set(s.id, isBlocked ? { ...s, available: false } : s);
+        }
+    }
+
+    const allStations = Array.from(mergedStationMap.values());
+
+    // Check single-charge feasibility if all station providers failed with 0 stations
+    const primarySpeed = corridors[0].duration > 0 ? corridors[0].distance / corridors[0].duration : 25;
+    const directCheckEnergy = computeSegmentEnergy(
+        { distance_m: corridors[0].distance, speed_ms: primarySpeed, grade_deg: 1.5, congestionRatio },
+        vehicle
+    );
+    const directEnergyPossible =
+        (req.batteryLevel / 100) * vehicle.batteryCapacityKwh >= directCheckEnergy.congestionEnergy_kWh;
+
+    if (allStations.length === 0 && !anyLiveSuccess && !directEnergyPossible) {
+        return buildErrorResponse(
+            'NO_ROUTE',
+            'Charging station providers (Overpass/Nominatim) are temporarily unreachable and destination exceeds single-charge range.',
+            startTime
+        );
+    }
+
+    // ── Step 3: Evaluate every candidate corridor under full physics + action-masked graph search ──
+    const evaluations = await Promise.all(
+        corridors.map((corridor, idx) =>
+            evaluateCorridor(req, corridor, elevations[idx], allStations, vehicle, congestionRatio)
+        )
+    );
+
+    // Pick Shortest-Distance candidate
+    const shortestEval = evaluations.reduce((best, cur) => {
+        if (cur.totalDistance_km < best.totalDistance_km - 0.1) return cur;
+        if (Math.abs(cur.totalDistance_km - best.totalDistance_km) <= 0.1 && cur.missionSuccess && !best.missionSuccess) {
+            return cur;
+        }
+        return best;
+    });
+
+    // Pick Lowest-Energy candidate (strictly preferring feasible / zero-violation routes)
+    const feasibleEvals = evaluations.filter((e) => e.missionSuccess);
+    const energyPool = feasibleEvals.length > 0 ? feasibleEvals : evaluations;
+    const lowestEnergyEval = energyPool.reduce((best, cur) => {
+        if (cur.totalEnergyUsed_kWh < best.totalEnergyUsed_kWh - 0.05) return cur;
+        if (Math.abs(cur.totalEnergyUsed_kWh - best.totalEnergyUsed_kWh) <= 0.05 && cur.totalDistance_km < best.totalDistance_km) {
+            return cur;
+        }
+        return best;
+    });
+
+    // Determine whether the Shortest-Distance path and Lowest-Energy path genuinely diverge
+    const chord_m = haversineDistance(req.originLat, req.originLng, req.destLat, req.destLng);
+    const overlapThreshold_m = Math.max(2500, Math.min(25_000, chord_m * 0.03));
+    const overlap =
+        shortestEval === lowestEnergyEval
+            ? 1.0
+            : computePolylineOverlap(
+                  shortestEval.rawRoadCoords,
+                  lowestEnergyEval.rawRoadCoords,
+                  overlapThreshold_m
+              );
+
+    const energySavedBetweenRoutes_kWh = Math.max(
+        0,
+        Math.round((shortestEval.totalEnergyUsed_kWh - lowestEnergyEval.totalEnergyUsed_kWh) * 100) / 100
+    );
+    const pathsDiverge =
+        shortestEval !== lowestEnergyEval &&
+        overlap < 0.88 &&
+        (energySavedBetweenRoutes_kWh >= 0.2 ||
+            (lowestEnergyEval.missionSuccess && !shortestEval.missionSuccess));
+
+    const primary = lowestEnergyEval;
 
     const baseEnergyResult = computeSegmentEnergy(
         { distance_m: 100_000, speed_ms: 25, grade_deg: 0, congestionRatio: 0 },
@@ -707,44 +1057,67 @@ export async function calculatePhysicsRoute(req: RouteRequest): Promise<RouteRes
               100
             : 0;
 
-    // Compare against unconstrained Dijkstra baseline energy consumption (~13% higher per paper Table V)
-    const dijkstraEnergy_kWh = totalDistance_km * (baseEnergyResult.netEnergy_kWh / 100) * 1.13;
-    const energySaved_pct =
-        dijkstraEnergy_kWh > 0
-            ? ((dijkstraEnergy_kWh - totalEnergyUsed_kWh) / dijkstraEnergy_kWh) * 100
+    const energySavedPctVsShortest =
+        shortestEval.totalEnergyUsed_kWh > 0
+            ? Math.round((energySavedBetweenRoutes_kWh / shortestEval.totalEnergyUsed_kWh) * 1000) / 10
             : 0;
 
-    const missionSuccess = plan.feasible && currentSoc_pct > 0 && constraintViolations === 0;
-    const status = missionSuccess ? 'SUCCESS' : 'CRITICAL_BATTERY_WARN';
+    let divergenceReason: string | undefined;
+    if (pathsDiverge) {
+        const climbDiff_m =
+            shortestEval.elevationMetrics.elevationGain_m -
+            lowestEnergyEval.elevationMetrics.elevationGain_m;
+        if (!shortestEval.missionSuccess && lowestEnergyEval.missionSuccess) {
+            divergenceReason = 'Shortest path violates battery reserve; alternate corridor completes safely.';
+        } else if (climbDiff_m > 20) {
+            divergenceReason = `Flatter corridor avoids +${climbDiff_m} m elevation climb, saving ${energySavedBetweenRoutes_kWh} kWh.`;
+        } else {
+            divergenceReason = `Lower-energy corridor saves ${energySavedBetweenRoutes_kWh} kWh (${energySavedPctVsShortest}%) vs. shortest path.`;
+        }
+    }
 
-    const roadPath: [number, number][] | undefined = verifiedRoute?.geometry?.coordinates?.map(
-        (c) => [c[1], c[0]] as [number, number]
-    );
+    const endTime = performance.now();
+    const latency_ms = endTime - startTime;
 
     return {
-        status,
+        status: primary.status,
         algorithm: 'PI-DDQN',
         latency: Math.round(latency_ms * 100) / 100,
-        coordinates: waypointCoords,
-        chargingStops,
-        socProfile,
-        roadPath,
+        coordinates: primary.coordinates,
+        chargingStops: primary.chargingStops,
+        socProfile: primary.socProfile,
+        roadPath: primary.roadPath,
+        elevationMetrics: primary.elevationMetrics,
+        routeComparison: {
+            pathsDiverge,
+            lowestEnergy_kWh: lowestEnergyEval.totalEnergyUsed_kWh,
+            lowestEnergyDistance_km: lowestEnergyEval.totalDistance_km,
+            lowestEnergyElevationGain_m: lowestEnergyEval.elevationMetrics.elevationGain_m,
+            shortest_kWh: shortestEval.totalEnergyUsed_kWh,
+            shortestDistance_km: shortestEval.totalDistance_km,
+            shortestElevationGain_m: shortestEval.elevationMetrics.elevationGain_m,
+            energySaved_kWh: energySavedBetweenRoutes_kWh,
+            energySaved_pct: energySavedPctVsShortest,
+            shortestRoadPath: pathsDiverge ? shortestEval.roadPath : undefined,
+            shortestChargingStopsCount: shortestEval.chargingStops.length,
+            reason: divergenceReason,
+        },
         metrics: {
-            energyConsumption_kWh_per_100km: Math.round(energyPer100km * 100) / 100,
-            totalEnergyUsed_kWh: Math.round(totalEnergyUsed_kWh * 100) / 100,
-            totalDistance_km: Math.round(totalDistance_km * 10) / 10,
-            totalTime_mins: Math.round(totalTime_s / 60),
-            constraintViolations,
-            socAtArrival_pct: Math.max(0, Math.round(currentSoc_pct * 10) / 10),
+            energyConsumption_kWh_per_100km: primary.energyConsumption_kWh_per_100km,
+            totalEnergyUsed_kWh: primary.totalEnergyUsed_kWh,
+            totalDistance_km: primary.totalDistance_km,
+            totalTime_mins: primary.totalTime_mins,
+            constraintViolations: primary.constraintViolations,
+            socAtArrival_pct: primary.socAtArrival_pct,
             congestionLevel: req.congestionLevel,
             congestionPenalty_pct: Math.round(congestionPenalty_pct * 10) / 10,
-            chargingStopsCount: chargingStops.length,
-            missionSuccess,
-            actionsMasked: plan.actionsMasked,
+            chargingStopsCount: primary.chargingStops.length,
+            missionSuccess: primary.missionSuccess,
+            actionsMasked: primary.actionsMasked,
         },
-        energySaved: Math.max(0, Math.round(energySaved_pct * 100) / 100),
-        confidence: missionSuccess ? 0.998 : 0.65,
-        message: missionSuccess
+        energySaved: primary.energySaved,
+        confidence: primary.missionSuccess ? 0.998 : 0.65,
+        message: primary.missionSuccess
             ? undefined
             : 'Vehicle range is insufficient to bridge charging station gap along this route.',
     };
@@ -763,10 +1136,6 @@ interface RouteSegment {
     avgSpeed_ms: number;
 }
 
-/**
- * Break a route polyline into segments of roughly equal length
- * and scale distances to match OSRM's exact leg distance.
- */
 function buildSegments(
     coords: [number, number][],
     osrmLegDistance_m: number,
@@ -807,7 +1176,6 @@ function buildSegments(
         }
     }
 
-    // Scale segment lengths uniformly so sum matches OSRM leg distance when available
     if (totalRawDist > 0 && osrmLegDistance_m > 0) {
         const scale = osrmLegDistance_m / totalRawDist;
         for (const s of rawSegments) {

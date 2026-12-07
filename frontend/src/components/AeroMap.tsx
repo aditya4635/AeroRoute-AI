@@ -5,7 +5,6 @@ import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
 import { useEffect } from 'react';
 
-// Distinct marker icons for each waypoint type
 const originIcon = new L.Icon({
     iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
     shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
@@ -47,6 +46,16 @@ interface TelemetryData {
     coordinates: number[][];
     chargingStops?: ChargingStopInfo[];
     roadPath?: [number, number][];
+    routeComparison?: {
+        pathsDiverge: boolean;
+        lowestEnergy_kWh: number;
+        lowestEnergyDistance_km: number;
+        lowestEnergyElevationGain_m: number;
+        shortest_kWh: number;
+        shortestDistance_km: number;
+        shortestElevationGain_m: number;
+        shortestRoadPath?: [number, number][];
+    };
 }
 
 interface AeroMapProps {
@@ -54,7 +63,6 @@ interface AeroMapProps {
     onMapClick: (lat: number, lng: number) => void;
 }
 
-// Capture Map Clicks
 function MapClickHandler({ onMapClick }: { onMapClick: (lat: number, lng: number) => void }) {
     useMapEvents({
         click(e) {
@@ -64,7 +72,6 @@ function MapClickHandler({ onMapClick }: { onMapClick: (lat: number, lng: number
     return null;
 }
 
-// Auto-fit bounds when route changes
 function MapBoundsFitter({ positions }: { positions: [number, number][] }) {
     const map = useMap();
     useEffect(() => {
@@ -85,11 +92,24 @@ export default function AeroMap({ telemetry, onMapClick }: AeroMapProps) {
         : [];
 
     const roadPath = telemetry?.roadPath || [];
-    const mapCenter = waypoints.length > 0 ? waypoints[0] : defaultCenter;
+    const comparison = telemetry?.routeComparison;
+    const pathsDiverge = Boolean(comparison?.pathsDiverge && comparison.shortestRoadPath?.length);
+    const shortestRoadPath = pathsDiverge ? (comparison!.shortestRoadPath as [number, number][]) : [];
 
+    const mapCenter = waypoints.length > 0 ? waypoints[0] : defaultCenter;
     const origin = waypoints.length > 0 ? waypoints[0] : null;
     const destination = waypoints.length > 1 ? waypoints[waypoints.length - 1] : null;
     const chargingStops = telemetry?.chargingStops || [];
+
+    const samplePath = (pts: [number, number][]) =>
+        pts.filter((_, idx) => idx % Math.max(1, Math.floor(pts.length / 25)) === 0);
+
+    // Sample bounds across both routes when divergent so both corridors fit inside viewport
+    const boundsPositions: [number, number][] = pathsDiverge
+        ? [...waypoints, ...samplePath(roadPath), ...samplePath(shortestRoadPath)]
+        : roadPath.length >= 2
+          ? [...waypoints, ...samplePath(roadPath)]
+          : waypoints;
 
     return (
         <MapContainer center={mapCenter} zoom={5} style={{ height: '100%', width: '100%', minHeight: '500px' }}>
@@ -99,12 +119,39 @@ export default function AeroMap({ telemetry, onMapClick }: AeroMapProps) {
             />
             <MapClickHandler onMapClick={onMapClick} />
 
-            {/* Draw the Physical Road Path */}
-            {roadPath.length > 0 && (
-                <Polyline positions={roadPath} color="#10b981" weight={4} opacity={0.8} />
+            {/* Alternate Shortest-Distance Path (only drawn when it diverges from Lowest-Energy path) */}
+            {pathsDiverge && shortestRoadPath.length >= 2 && (
+                <Polyline
+                    positions={shortestRoadPath}
+                    color="#f59e0b"
+                    weight={4}
+                    opacity={0.85}
+                    dashArray="8, 8"
+                >
+                    <Popup>
+                        <strong>Shortest-Distance Path</strong><br />
+                        Distance: {comparison!.shortestDistance_km.toFixed(1)} km<br />
+                        Energy: {comparison!.shortest_kWh.toFixed(2)} kWh<br />
+                        Elevation Climb: +{comparison!.shortestElevationGain_m} m
+                    </Popup>
+                </Polyline>
             )}
 
-            {/* Fallback: draw straight line */}
+            {/* Primary Optimal Lowest-Energy Path (PI-DDQN) */}
+            {roadPath.length > 0 && (
+                <Polyline positions={roadPath} color="#10b981" weight={5} opacity={0.9}>
+                    {comparison && (
+                        <Popup>
+                            <strong>{pathsDiverge ? 'Lowest-Energy Path (PI-DDQN)' : 'Optimal Path (Shortest = Lowest Energy)'}</strong><br />
+                            Distance: {comparison.lowestEnergyDistance_km.toFixed(1)} km<br />
+                            Energy: {comparison.lowestEnergy_kWh.toFixed(2)} kWh<br />
+                            Elevation Climb: +{comparison.lowestEnergyElevationGain_m} m
+                        </Popup>
+                    )}
+                </Polyline>
+            )}
+
+            {/* Fallback straight-line waypoints if roadPath is absent */}
             {roadPath.length === 0 && waypoints.length >= 2 && (
                 <Polyline positions={waypoints} color="#3b82f6" weight={3} opacity={0.6} dashArray="10,8" />
             )}
@@ -116,7 +163,7 @@ export default function AeroMap({ telemetry, onMapClick }: AeroMapProps) {
                 </Marker>
             )}
 
-            {/* Explicit Charging Stops */}
+            {/* Charging Stops along Primary Route */}
             {chargingStops.map((stop, idx) => (
                 <Marker key={`charger-${idx}`} position={[stop.lat, stop.lng]} icon={chargerIcon}>
                     <Popup>
@@ -136,8 +183,7 @@ export default function AeroMap({ telemetry, onMapClick }: AeroMapProps) {
                 </Marker>
             )}
 
-            {/* Auto-fit map bounds */}
-            {waypoints.length >= 2 && <MapBoundsFitter positions={waypoints} />}
+            {boundsPositions.length >= 2 && <MapBoundsFitter positions={boundsPositions} />}
         </MapContainer>
     );
 }

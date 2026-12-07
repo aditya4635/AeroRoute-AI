@@ -513,7 +513,8 @@ function deduplicateStations(stations: ChargingStation[]): ChargingStation[] {
  */
 export async function findStationsAlongRouteWithMeta(
     routeCoords: [number, number][],
-    corridorRadius_m: number = 35_000
+    corridorRadius_m: number = 35_000,
+    maxNominatimFallbackTiles: number = MAX_LIVE_FALLBACK_TILES
 ): Promise<StationSearchResult> {
     if (routeCoords.length < 2) {
         return {
@@ -530,12 +531,16 @@ export async function findStationsAlongRouteWithMeta(
     // Choose an evenly distributed subset of tiles allowed to invoke rate-limited Nominatim fallback
     // so cold-start latency stays bounded even if all Overpass mirrors are down.
     const nominatimAllowedIndices = new Set<number>();
-    if (tiles.length <= MAX_LIVE_FALLBACK_TILES) {
-        tiles.forEach((_, idx) => nominatimAllowedIndices.add(idx));
-    } else {
-        for (let k = 0; k < MAX_LIVE_FALLBACK_TILES; k++) {
-            const idx = Math.round((k * (tiles.length - 1)) / (MAX_LIVE_FALLBACK_TILES - 1));
-            nominatimAllowedIndices.add(idx);
+    if (maxNominatimFallbackTiles > 0) {
+        if (tiles.length <= maxNominatimFallbackTiles) {
+            tiles.forEach((_, idx) => nominatimAllowedIndices.add(idx));
+        } else if (maxNominatimFallbackTiles === 1) {
+            nominatimAllowedIndices.add(Math.floor(tiles.length / 2));
+        } else {
+            for (let k = 0; k < maxNominatimFallbackTiles; k++) {
+                const idx = Math.round((k * (tiles.length - 1)) / (maxNominatimFallbackTiles - 1));
+                nominatimAllowedIndices.add(idx);
+            }
         }
     }
 

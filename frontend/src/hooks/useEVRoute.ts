@@ -19,6 +19,29 @@ export interface SocWaypoint {
     lng: number;
 }
 
+export interface ElevationMetrics {
+    elevationGain_m: number;
+    elevationLoss_m: number;
+    minElevation_m: number;
+    maxElevation_m: number;
+    source: 'open-meteo' | 'synthetic';
+}
+
+export interface RouteComparison {
+    pathsDiverge: boolean;
+    lowestEnergy_kWh: number;
+    lowestEnergyDistance_km: number;
+    lowestEnergyElevationGain_m: number;
+    shortest_kWh: number;
+    shortestDistance_km: number;
+    shortestElevationGain_m: number;
+    energySaved_kWh: number;
+    energySaved_pct: number;
+    shortestRoadPath?: [number, number][];
+    shortestChargingStopsCount?: number;
+    reason?: string;
+}
+
 export interface RouteTelemetry {
     status: string;
     algorithm: string;
@@ -26,6 +49,8 @@ export interface RouteTelemetry {
     coordinates: number[][];
     chargingStops: ChargingStopInfo[];
     socProfile: SocWaypoint[];
+    elevationMetrics?: ElevationMetrics;
+    routeComparison?: RouteComparison;
     metrics: {
         energyConsumption_kWh_per_100km: number;
         totalEnergyUsed_kWh: number;

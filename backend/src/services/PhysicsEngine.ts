@@ -118,9 +118,12 @@ export function computeSegmentEnergy(segment: SegmentPhysics, vehicle: VehiclePa
 
     const netEnergy_kWh = grossEnergy_kWh - regenEnergy_kWh;
 
-    // Eq 9 — Apply congestion penalty: E_congested = E_net * (1 + 0.2 * δ)
+    // Eq 9 — Apply congestion penalty on positive traction energy; preserve downhill regen credit
     const congestionFactor = computeCongestionFactor(segment.congestionRatio);
-    const congestionEnergy_kWh = Math.max(0, netEnergy_kWh * (1 + PHYSICS.MAX_CONGESTION_PENALTY * congestionFactor));
+    const congestionEnergy_kWh =
+        netEnergy_kWh >= 0
+            ? netEnergy_kWh * (1 + PHYSICS.MAX_CONGESTION_PENALTY * congestionFactor)
+            : netEnergy_kWh;
 
     return {
         grossEnergy_kWh,

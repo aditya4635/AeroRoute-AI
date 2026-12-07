@@ -273,6 +273,45 @@ export default function Dashboard() {
                                 <span className="uppercase text-sm">Charging Stops:</span>
                                 <span className="font-black text-sm">{telemetry.metrics?.chargingStopsCount}</span>
                             </div>
+
+                            {telemetry.elevationMetrics && (
+                                <div className="flex justify-between items-center py-2 border-b-4 border-black">
+                                    <span className="uppercase text-sm">Elevation (Climb / Drop):</span>
+                                    <span className="font-black text-sm">
+                                        +{telemetry.elevationMetrics.elevationGain_m}m / -{telemetry.elevationMetrics.elevationLoss_m}m
+                                        <span className="ml-2 text-[10px] border border-black px-1 bg-yellow-100">
+                                            {telemetry.elevationMetrics.source === 'open-meteo' ? 'DEM' : 'SYNTH'}
+                                        </span>
+                                    </span>
+                                </div>
+                            )}
+
+                            {telemetry.routeComparison && (
+                                telemetry.routeComparison.pathsDiverge ? (
+                                    <div className="mt-4 border-4 border-black p-3 bg-emerald-50 text-xs space-y-2">
+                                        <div className="font-black uppercase text-sm border-b-2 border-black pb-1">
+                                            Dual Route Analysis (Divergent)
+                                        </div>
+                                        <div className="flex justify-between items-center">
+                                            <span className="font-black text-emerald-700">● LOWEST ENERGY:</span>
+                                            <span>{telemetry.routeComparison.lowestEnergyDistance_km.toFixed(1)} km · {telemetry.routeComparison.lowestEnergy_kWh.toFixed(1)} kWh · +{telemetry.routeComparison.lowestEnergyElevationGain_m}m</span>
+                                        </div>
+                                        <div className="flex justify-between items-center">
+                                            <span className="font-black text-amber-600">╍ SHORTEST PATH:</span>
+                                            <span>{telemetry.routeComparison.shortestDistance_km.toFixed(1)} km · {telemetry.routeComparison.shortest_kWh.toFixed(1)} kWh · +{telemetry.routeComparison.shortestElevationGain_m}m</span>
+                                        </div>
+                                        {telemetry.routeComparison.reason && (
+                                            <div className="pt-1 border-t-2 border-black font-bold text-black">
+                                                {telemetry.routeComparison.reason}
+                                            </div>
+                                        )}
+                                    </div>
+                                ) : (
+                                    <div className="mt-3 border-2 border-black p-2 bg-gray-100 text-xs font-black uppercase text-center">
+                                        Single Optimal Path: Shortest Distance = Lowest Energy
+                                    </div>
+                                )
+                            )}
                             
                             {telemetry.chargingStops?.length > 0 && (
                                 <div className="mt-4 border-4 border-black p-3 bg-yellow-50 text-sm">
@@ -308,10 +347,17 @@ export default function Dashboard() {
                         />
                         
                         {telemetry && (
-                            <div className="absolute top-4 right-4 z-[1000] bg-white border-4 border-black p-3 font-black text-xs shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] uppercase">
+                            <div className="absolute top-4 right-4 z-[1000] bg-white border-4 border-black p-3 font-black text-xs shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] uppercase space-y-1">
                                 <p className="text-black">Charging Stops: {Math.max(0, telemetry.coordinates.length - 2)}</p>
-                                <p className="text-emerald-600 mt-1">Algorithm: PI-DQN</p>
-                                <p className="text-gray-500 mt-1">Status: Available Only</p>
+                                <p className="text-emerald-600">Algorithm: PI-DDQN</p>
+                                {telemetry.routeComparison?.pathsDiverge ? (
+                                    <div className="pt-1 border-t-2 border-black space-y-1">
+                                        <p className="text-emerald-700">━━ Lowest Energy ({telemetry.routeComparison.lowestEnergy_kWh.toFixed(1)} kWh)</p>
+                                        <p className="text-amber-600">╍╍ Shortest Path ({telemetry.routeComparison.shortest_kWh.toFixed(1)} kWh)</p>
+                                    </div>
+                                ) : (
+                                    <p className="text-gray-600">━━ Single Optimal Path</p>
+                                )}
                             </div>
                         )}
                     </div>
